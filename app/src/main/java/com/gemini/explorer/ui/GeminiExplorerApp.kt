@@ -42,8 +42,10 @@ fun GeminiExplorerApp(vm: AppViewModel) {
             SettingsScreen(
                 state = state,
                 onBack = { nav.popBackStack() },
-                onSave = { vm.saveKey(it) },
-                onRemove = { vm.removeKey() }
+                onSave = { key, label -> vm.saveKey(key, label) },
+                onSelect = { vm.selectKey(it) },
+                onDelete = { vm.deleteKey(it) },
+                onGetKey = { vm.revealKey(it) }
             )
         }
         composable("models") {
