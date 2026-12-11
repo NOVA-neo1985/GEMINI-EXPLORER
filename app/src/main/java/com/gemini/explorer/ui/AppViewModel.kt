@@ -23,8 +23,17 @@ data class TestState(
     val error: String? = null
 )
 
+/** What the UI may know about a saved key without holding the full secret in state. */
+data class SavedKeyInfo(
+    val id: String,
+    val label: String,
+    val preview: String,
+    val active: Boolean
+)
+
 data class UiState(
     val hasKey: Boolean = false,
+    val savedKeys: List<SavedKeyInfo> = emptyList(),
     val connection: ConnectionStatus = ConnectionStatus.NO_KEY,
     val message: String? = null,
     val models: List<GeminiModel> = emptyList(),
@@ -42,13 +51,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val store = SecureKeyStore(app)
     private val client = GeminiApiClient()
 
-    private val _state = MutableStateFlow(
-        UiState(
-            hasKey = store.loadApiKey() != null,
-            lastScanMs = store.lastScanMs(),
-            modelCount = store.lastModelCount()
-        )
-    )
+    private val _state = MutableStateFlow(initialState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     private var scanJob: Job? = null
@@ -57,6 +60,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     init {
         if (_state.value.hasKey) scanModels()
     }
+
+    private fun initialState(): UiState {
+        val infos = keyInfos()
+        return UiState(
+            hasKey = infos.isNotEmpty(),
+            savedKeys = infos,
+            lastScanMs = store.lastScanMs(),
+            modelCount = store.lastModelCount()
+        )
+    }
+
+    private fun keyInfos(): List<SavedKeyInfo> {
+        val keys = store.loadKeys()
+        val activeId = (keys.firstOrNull { it.id == store.activeId() } ?: keys.firstOrNull())?.id
+        return keys.map { SavedKeyInfo(it.id, it.label, preview(it.key), it.id == activeId) }
+    }
+
+    private fun preview(key: String): String =
+        if (key.length <= 8) "••••••••" else key.take(4) + "••••••••" + key.takeLast(4)
+
+    /** Used by the settings screen for SHOW and COPY. */
+    fun revealKey(id: String): String? = store.loadKeys().firstOrNull { it.id == id }?.key
 
     fun scanModels() {
         val key = store.loadApiKey()
@@ -93,7 +118,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun saveKey(raw: String) {
+    private fun rescan() {
+        scanJob?.cancel()
+        _state.update { it.copy(scanning = false) }
+        scanModels()
+    }
+
+    fun saveKey(raw: String, label: String) {
         val key = raw.trim()
         if (key.isEmpty()) {
             _state.update { it.copy(settingsMessage = "Enter an API key first.", settingsOk = false) }
@@ -104,18 +135,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(settingsBusy = true, settingsMessage = null, settingsOk = false) }
             try {
                 client.validateKey(key)
-                if (!store.saveApiKey(key)) {
+                val added = store.addKey(label, key)
+                if (added == null) {
                     _state.update {
                         it.copy(settingsBusy = false, settingsOk = false,
                             settingsMessage = "The key is valid but could not be stored securely on this device.")
                     }
                     return@launch
                 }
+                val infos = keyInfos()
                 _state.update {
-                    it.copy(settingsBusy = false, settingsOk = true, hasKey = true,
-                        settingsMessage = "Key validated with Google and stored securely.")
+                    it.copy(settingsBusy = false, settingsOk = true, hasKey = true, savedKeys = infos,
+                        settingsMessage = "Key validated with Google and saved.")
                 }
-                scanModels()
+                rescan()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -124,11 +157,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun removeKey() {
-        scanJob?.cancel()
-        testJob?.cancel()
-        store.clearApiKey()
-        _state.value = UiState()
+    fun selectKey(id: String) {
+        store.setActive(id)
+        val infos = keyInfos()
+        _state.update { it.copy(savedKeys = infos, settingsMessage = null, settingsOk = false) }
+        rescan()
+    }
+
+    fun deleteKey(id: String) {
+        val wasActive = keyInfos().firstOrNull { it.id == id }?.active == true
+        store.deleteKey(id)
+        val infos = keyInfos()
+        if (infos.isEmpty()) {
+            scanJob?.cancel()
+            testJob?.cancel()
+            _state.value = UiState()
+            return
+        }
+        _state.update { it.copy(savedKeys = infos, settingsMessage = null, settingsOk = false) }
+        if (wasActive) rescan()
     }
 
     fun resetTest() {
