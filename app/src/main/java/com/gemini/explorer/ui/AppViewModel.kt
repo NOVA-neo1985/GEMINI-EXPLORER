@@ -4,16 +4,24 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.gemini.explorer.data.GeminiModel
+import com.gemini.explorer.data.ProbeResult
 import com.gemini.explorer.data.SecureKeyStore
 import com.gemini.explorer.network.ApiException
 import com.gemini.explorer.network.GeminiApiClient
+import com.gemini.explorer.network.ModelScout
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 enum class ConnectionStatus { NO_KEY, CHECKING, CONNECTED, ERROR }
 
@@ -31,6 +39,16 @@ data class SavedKeyInfo(
     val active: Boolean
 )
 
+data class ScoutState(
+    val running: Boolean = false,
+    val finished: Boolean = false,
+    val total: Int = 0,
+    val done: Int = 0,
+    val current: String? = null,
+    val results: List<ProbeResult> = emptyList(),
+    val note: String? = null
+)
+
 data class UiState(
     val hasKey: Boolean = false,
     val savedKeys: List<SavedKeyInfo> = emptyList(),
@@ -43,19 +61,22 @@ data class UiState(
     val settingsBusy: Boolean = false,
     val settingsMessage: String? = null,
     val settingsOk: Boolean = false,
-    val test: TestState = TestState()
+    val test: TestState = TestState(),
+    val scout: ScoutState = ScoutState()
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val store = SecureKeyStore(app)
     private val client = GeminiApiClient()
+    private val scout = ModelScout()
 
     private val _state = MutableStateFlow(initialState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     private var scanJob: Job? = null
     private var testJob: Job? = null
+    private var scoutJob: Job? = null
 
     init {
         if (_state.value.hasKey) scanModels()
@@ -83,7 +104,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Used by the settings screen for SHOW and COPY. */
     fun revealKey(id: String): String? = store.loadKeys().firstOrNull { it.id == id }?.key
 
-    fun scanModels() {
+    // ---------------------------------------------------------------- scanning
+
+    fun scanModels(thenScout: Boolean = false) {
         val key = store.loadApiKey()
         if (key == null) {
             _state.update {
@@ -108,6 +131,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         message = if (models.isEmpty()) "The API returned an empty model list for this key." else null
                     )
                 }
+                if (thenScout && models.isNotEmpty()) startScout()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -118,11 +142,55 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun rescan() {
+    private fun rescan(thenScout: Boolean = false) {
         scanJob?.cancel()
-        _state.update { it.copy(scanning = false) }
-        scanModels()
+        scoutJob?.cancel()
+        _state.update { it.copy(scanning = false, scout = ScoutState()) }
+        scanModels(thenScout)
     }
+
+    // ---------------------------------------------------------------- scout
+
+    fun startScout() {
+        val key = store.loadApiKey()
+        val models = _state.value.models
+        if (key == null || models.isEmpty()) {
+            _state.update { it.copy(scout = it.scout.copy(note = "Scan your models first.")) }
+            return
+        }
+        if (_state.value.scout.running) return
+        scoutJob = viewModelScope.launch { runScout(key, models) }
+    }
+
+    fun stopScout() {
+        scoutJob?.cancel()
+        _state.update {
+            it.copy(scout = it.scout.copy(running = false, current = null, note = "Scout stopped."))
+        }
+    }
+
+    private suspend fun runScout(key: String, models: List<GeminiModel>) {
+        _state.update { it.copy(scout = ScoutState(running = true, total = models.size)) }
+        val gate = Semaphore(3)
+        coroutineScope {
+            models.map { model ->
+                async {
+                    gate.withPermit {
+                        ensureActive()
+                        _state.update { s -> s.copy(scout = s.scout.copy(current = model.title)) }
+                        val result = scout.probe(key, model)
+                        ensureActive()
+                        _state.update { s ->
+                            s.copy(scout = s.scout.copy(done = s.scout.done + 1, results = s.scout.results + result))
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+        _state.update { s -> s.copy(scout = s.scout.copy(running = false, finished = true, current = null)) }
+    }
+
+    // ---------------------------------------------------------------- keys
 
     fun saveKey(raw: String, label: String) {
         val key = raw.trim()
@@ -146,9 +214,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val infos = keyInfos()
                 _state.update {
                     it.copy(settingsBusy = false, settingsOk = true, hasKey = true, savedKeys = infos,
-                        settingsMessage = "Key validated with Google and saved.")
+                        settingsMessage = "Key validated with Google and saved. Scout is testing your models.")
                 }
-                rescan()
+                rescan(thenScout = true)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -171,12 +239,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (infos.isEmpty()) {
             scanJob?.cancel()
             testJob?.cancel()
+            scoutJob?.cancel()
             _state.value = UiState()
             return
         }
         _state.update { it.copy(savedKeys = infos, settingsMessage = null, settingsOk = false) }
         if (wasActive) rescan()
     }
+
+    // ---------------------------------------------------------------- single-model test
 
     fun resetTest() {
         testJob?.cancel()
