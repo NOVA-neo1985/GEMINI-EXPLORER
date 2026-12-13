@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.gemini.explorer.data.ProbeStatus
 import com.gemini.explorer.ui.ConnectionStatus
 import com.gemini.explorer.ui.UiState
 import com.gemini.explorer.ui.components.GradientButton
@@ -45,7 +46,8 @@ fun DashboardScreen(
     state: UiState,
     onScan: () -> Unit,
     onSettings: () -> Unit,
-    onBrowse: () -> Unit
+    onBrowse: () -> Unit,
+    onScout: () -> Unit
 ) {
     Box(
         Modifier.fillMaxSize().background(Gx.Background).safeDrawingPadding(),
@@ -80,6 +82,8 @@ fun DashboardScreen(
                 }
             }
 
+            ScoutCard(state, onScout)
+
             if (state.scanning) {
                 LinearProgressIndicator(
                     modifier = Modifier.fillMaxWidth(),
@@ -106,6 +110,23 @@ fun DashboardScreen(
                 modifier = Modifier.fillMaxWidth()
             )
         }
+    }
+}
+
+@Composable
+private fun ScoutCard(state: UiState, onScout: () -> Unit) {
+    val scout = state.scout
+    val ok = scout.results.count { it.status == ProbeStatus.OK }
+    GxCard(Modifier.fillMaxWidth(), onClick = onScout) {
+        SectionLabel("SCOUT · MODEL TESTER")
+        Text(
+            when {
+                scout.running -> "Testing ${scout.done} of ${scout.total}…"
+                scout.finished -> "$ok of ${scout.total} models responded. Tap to view."
+                else -> "Tap to test which models actually respond."
+            },
+            color = Gx.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold
+        )
     }
 }
 
