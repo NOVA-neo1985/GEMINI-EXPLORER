@@ -147,7 +147,6 @@ private fun LabCard(state: UiState, onLab: () -> Unit) {
         )
     }
 }
-
 @Composable
 private fun Header() {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
