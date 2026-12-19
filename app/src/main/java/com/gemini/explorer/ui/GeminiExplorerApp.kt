@@ -14,6 +14,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.gemini.explorer.ui.screens.DashboardScreen
+import com.gemini.explorer.ui.screens.LabScreen
 import com.gemini.explorer.ui.screens.ModelDetailScreen
 import com.gemini.explorer.ui.screens.ModelListScreen
 import com.gemini.explorer.ui.screens.ScoutScreen
@@ -45,7 +46,8 @@ fun GeminiExplorerApp(vm: AppViewModel) {
                 onScan = { vm.scanModels() },
                 onSettings = { nav.navigate("settings") },
                 onBrowse = { nav.navigate("models") },
-                onScout = { nav.navigate("scout") }
+                onScout = { nav.navigate("scout") },
+                onLab = { nav.navigate("lab") }
             )
         }
         composable("settings") {
@@ -65,6 +67,15 @@ fun GeminiExplorerApp(vm: AppViewModel) {
                 onStart = { vm.startScout() },
                 onStop = { vm.stopScout() },
                 onOpen = { nav.navigate("detail/" + Uri.encode(it)) }
+            )
+        }
+        composable("lab") {
+            LabScreen(
+                state = state,
+                onBack = { nav.popBackStack() },
+                onRun = { test, name, uri -> vm.runLab(test, name, uri) },
+                onStop = { vm.stopLab() },
+                onReplay = { vm.replayAudio() }
             )
         }
         composable("models") {
