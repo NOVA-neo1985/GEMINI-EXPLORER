@@ -47,7 +47,8 @@ fun DashboardScreen(
     onScan: () -> Unit,
     onSettings: () -> Unit,
     onBrowse: () -> Unit,
-    onScout: () -> Unit
+    onScout: () -> Unit,
+    onLab: () -> Unit
 ) {
     Box(
         Modifier.fillMaxSize().background(Gx.Background).safeDrawingPadding(),
@@ -83,6 +84,7 @@ fun DashboardScreen(
             }
 
             ScoutCard(state, onScout)
+            LabCard(state, onLab)
 
             if (state.scanning) {
                 LinearProgressIndicator(
@@ -124,6 +126,22 @@ private fun ScoutCard(state: UiState, onScout: () -> Unit) {
                 scout.running -> "Testing ${scout.done} of ${scout.total}…"
                 scout.finished -> "$ok of ${scout.total} models responded. Tap to view."
                 else -> "Tap to test which models actually respond."
+            },
+            color = Gx.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+@Composable
+private fun LabCard(state: UiState, onLab: () -> Unit) {
+    val lab = state.lab
+    GxCard(Modifier.fillMaxWidth(), onClick = onLab) {
+        SectionLabel("LAB · SPECIALIST TESTERS")
+        Text(
+            when {
+                lab.running -> "Running ${lab.test?.label ?: ""} test…"
+                lab.outcome != null -> "Last: ${lab.test?.label ?: ""} ${if (lab.outcome.passed) "passed" else "failed"}. Tap to open."
+                else -> "Live, duplex, embedding, tools, audio and video tests. Tap to open."
             },
             color = Gx.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold
         )
