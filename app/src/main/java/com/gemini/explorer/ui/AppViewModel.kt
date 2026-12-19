@@ -1,15 +1,25 @@
 package com.gemini.explorer.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.gemini.explorer.data.GeminiModel
+import com.gemini.explorer.data.LabInputException
+import com.gemini.explorer.data.LabOutcome
+import com.gemini.explorer.data.LabState
+import com.gemini.explorer.data.LabStep
+import com.gemini.explorer.data.LabTest
 import com.gemini.explorer.data.ProbeResult
 import com.gemini.explorer.data.SecureKeyStore
 import com.gemini.explorer.network.ApiException
 import com.gemini.explorer.network.GeminiApiClient
+import com.gemini.explorer.network.LabTester
+import com.gemini.explorer.network.LiveTester
 import com.gemini.explorer.network.ModelScout
+import com.gemini.explorer.util.PcmPlayer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -22,6 +32,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 
 enum class ConnectionStatus { NO_KEY, CHECKING, CONNECTED, ERROR }
 
@@ -62,7 +74,8 @@ data class UiState(
     val settingsMessage: String? = null,
     val settingsOk: Boolean = false,
     val test: TestState = TestState(),
-    val scout: ScoutState = ScoutState()
+    val scout: ScoutState = ScoutState(),
+    val lab: LabState = LabState()
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -70,6 +83,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val store = SecureKeyStore(app)
     private val client = GeminiApiClient()
     private val scout = ModelScout()
+    private val labTester = LabTester()
+    private val liveTester = LiveTester()
+    private val player = PcmPlayer()
 
     private val _state = MutableStateFlow(initialState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -77,9 +93,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var scanJob: Job? = null
     private var testJob: Job? = null
     private var scoutJob: Job? = null
+    private var labJob: Job? = null
+    private var lastSpeech: Pair<ByteArray, Int>? = null
 
     init {
         if (_state.value.hasKey) scanModels()
+    }
+
+    override fun onCleared() {
+        player.stop()
+        super.onCleared()
     }
 
     private fun initialState(): UiState {
@@ -145,7 +168,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun rescan(thenScout: Boolean = false) {
         scanJob?.cancel()
         scoutJob?.cancel()
-        _state.update { it.copy(scanning = false, scout = ScoutState()) }
+        labJob?.cancel()
+        player.stop()
+        _state.update { it.copy(scanning = false, scout = ScoutState(), lab = LabState()) }
         scanModels(thenScout)
     }
 
@@ -188,6 +213,96 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }.awaitAll()
         }
         _state.update { s -> s.copy(scout = s.scout.copy(running = false, finished = true, current = null)) }
+    }
+
+    // ---------------------------------------------------------------- lab
+
+    fun runLab(test: LabTest, modelName: String, videoUri: Uri?) {
+        val key = store.loadApiKey()
+        val model = _state.value.models.firstOrNull { it.name == modelName }
+        if (key == null || model == null) {
+            _state.update {
+                it.copy(lab = LabState(test = test, outcome = LabOutcome(false, "No API key or model is selected.")))
+            }
+            return
+        }
+        labJob?.cancel()
+        player.stop()
+        lastSpeech = null
+        labJob = viewModelScope.launch {
+            _state.update { it.copy(lab = LabState(running = true, test = test, modelTitle = model.title)) }
+            val report: (LabStep) -> Unit = { step ->
+                _state.update { s -> s.copy(lab = s.lab.copy(steps = s.lab.steps + step)) }
+            }
+            try {
+                val outcome = when (test) {
+                    LabTest.LIVE -> liveTester.run(key, model, false, report)
+                    LabTest.DUPLEX -> liveTester.run(key, model, true, report)
+                    LabTest.EMBEDDING -> labTester.embedding(key, model, report)
+                    LabTest.TOOLS -> labTester.tools(key, model, report)
+                    LabTest.AUDIO -> labTester.audio(key, model, _state.value.models, report) { pcm, rate ->
+                        lastSpeech = pcm to rate
+                        player.play(pcm, rate)
+                        _state.update { s -> s.copy(lab = s.lab.copy(canReplay = true)) }
+                    }
+                    LabTest.VIDEO -> runVideo(key, model, videoUri, report)
+                }
+                _state.update { it.copy(lab = it.lab.copy(running = false, outcome = outcome)) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: LabInputException) {
+                _state.update {
+                    it.copy(lab = it.lab.copy(running = false, outcome = LabOutcome(false, e.message ?: "Invalid input.")))
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(lab = it.lab.copy(running = false, outcome = LabOutcome(false, "Unexpected error while testing.")))
+                }
+            }
+        }
+    }
+
+    fun stopLab() {
+        labJob?.cancel()
+        player.stop()
+        _state.update {
+            it.copy(lab = it.lab.copy(running = false, outcome = LabOutcome(false, "Stopped.")))
+        }
+    }
+
+    fun replayAudio() {
+        lastSpeech?.let { player.play(it.first, it.second) }
+    }
+
+    private suspend fun runVideo(key: String, model: GeminiModel, uri: Uri?, report: (LabStep) -> Unit): LabOutcome {
+        val isVeo = model.id.contains("veo", ignoreCase = true) && "predictLongRunning" in model.supportedMethods
+        if (isVeo) return labTester.videoGenerate(key, model, report)
+        if (uri == null) throw LabInputException("Pick a video first (tap PICK VIDEO).")
+        report(LabStep("Reading the video from your phone…"))
+        val (mime, bytes) = withContext(Dispatchers.IO) { readVideo(uri) }
+        report(LabStep("Video loaded (${bytes.size / 1024} KB, $mime)."))
+        return labTester.videoUnderstand(key, model, mime, bytes, report)
+    }
+
+    private fun readVideo(uri: Uri): Pair<String, ByteArray> {
+        val resolver = getApplication<Application>().contentResolver
+        val mime = resolver.getType(uri)?.takeIf { it.startsWith("video/") } ?: "video/mp4"
+        val input = resolver.openInputStream(uri) ?: throw LabInputException("Could not open that video.")
+        val out = ByteArrayOutputStream()
+        input.use { stream ->
+            val chunk = ByteArray(64 * 1024)
+            var total = 0
+            while (true) {
+                val n = stream.read(chunk)
+                if (n < 0) break
+                total += n
+                if (total > MAX_VIDEO_BYTES) {
+                    throw LabInputException("That video is bigger than 8 MB. Pick a shorter clip (about 10 seconds).")
+                }
+                out.write(chunk, 0, n)
+            }
+        }
+        return mime to out.toByteArray()
     }
 
     // ---------------------------------------------------------------- keys
@@ -240,6 +355,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             scanJob?.cancel()
             testJob?.cancel()
             scoutJob?.cancel()
+            labJob?.cancel()
+            player.stop()
             _state.value = UiState()
             return
         }
@@ -285,4 +402,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun Throwable.toUserMessage(): String =
         if (this is ApiException) message ?: "Google API error." else "Unexpected error. Please try again."
+
+    private companion object {
+        const val MAX_VIDEO_BYTES = 8 * 1024 * 1024
+    }
 }
